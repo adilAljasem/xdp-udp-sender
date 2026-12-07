@@ -1,0 +1,130 @@
+name: Build & Publish APT Repository (GitHub Pages)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Package version (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install APT packaging tools
+        run: sudo apt-get update && sudo apt-get install -y dpkg-dev apt-utils gnupg
+
+      - name: Publish standalone linux-x64 binary
+        run: |
+          dotnet publish XdpUdpSender.csproj \
+            -c Release \
+            -r linux-x64 \
+            --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:DebugType=None \
+            -o ./publish/linux-x64
+
+      - name: Build .deb package
+        run: |
+          chmod +x packaging/build-deb.sh
+          ./packaging/build-deb.sh "${{ steps.ver.outputs.version }}" ./publish/linux-x64/XdpUdpSender ./dist
+
+      - name: Generate signed APT repository
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          SITE="gh-pages-site"
+          mkdir -p "$SITE/pool/main" "$SITE/dists/stable/main/binary-amd64"
+          cp dist/*.deb "$SITE/pool/main/"
+
+          # Generate Packages and Packages.gz
+          (cd "$SITE" && dpkg-scanpackages --arch amd64 pool/main > dists/stable/main/binary-amd64/Packages)
+          gzip -k -f -9 "$SITE/dists/stable/main/binary-amd64/Packages"
+
+          # Generate Release file
+          (
+            cd "$SITE/dists/stable"
+            apt-ftparchive \
+              -o APT::FTPArchive::Release::Origin="xdp-udp-sender" \
+              -o APT::FTPArchive::Release::Label="xdp-udp-sender" \
+              -o APT::FTPArchive::Release::Suite="stable" \
+              -o APT::FTPArchive::Release::Codename="stable" \
+              -o APT::FTPArchive::Release::Architectures="amd64" \
+              -o APT::FTPArchive::Release::Components="main" \
+              release . > Release
+          )
+
+          # Import GPG private key and sign Release -> Release.gpg & InRelease
+          echo "$GPG_PRIVATE_KEY" | gpg --batch --import
+          KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/{print $5; exit}')"
+
+          GPG_OPTS=(--batch --yes --digest-algo SHA256 --local-user "$KEY_ID")
+          if [[ -n "${GPG_PASSPHRASE:-}" ]]; then
+            GPG_OPTS+=(--pinentry-mode loopback --passphrase "$GPG_PASSPHRASE")
+          fi
+
+          gpg "${GPG_OPTS[@]}" -abs -o "$SITE/dists/stable/Release.gpg" "$SITE/dists/stable/Release"
+          gpg "${GPG_OPTS[@]}" --clearsign -o "$SITE/dists/stable/InRelease" "$SITE/dists/stable/Release"
+          gpg --armor --export "$KEY_ID" > "$SITE/KEY.gpg"
+
+          # Simple landing page with install snippet
+          REPO_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+          cat > "$SITE/index.html" <<HTML
+          <!doctype html>
+          <html>
+          <head><meta charset="utf-8"><title>xdp-udp-sender APT Repository</title></head>
+          <body style="font-family: system-ui, sans-serif; max-width: 780px; margin: 2rem auto; padding: 0 1rem;">
+            <h1>xdp-udp-sender APT Repository</h1>
+            <p>Install on Ubuntu/Debian (amd64):</p>
+            <pre style="background:#111;color:#eee;padding:1rem;border-radius:6px;overflow-x:auto;">curl -fsSL ${REPO_URL}/KEY.gpg | sudo gpg --dearmor -o /usr/share/keyrings/xdp-udp-sender.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/xdp-udp-sender.gpg] ${REPO_URL} stable main" | sudo tee /etc/apt/sources.list.d/xdp-udp-sender.list
+          sudo apt update
+          sudo apt install xdp-udp-sender</pre>
+          </body>
+          </html>
+          HTML
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: gh-pages-site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

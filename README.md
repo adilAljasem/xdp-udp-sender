@@ -114,14 +114,6 @@ dotnet publish XdpUdpSender.csproj \
 - **On Linux:**
   ```bash
   chmod +x packaging/build-deb.sh
-  ./packaging/build-deb.sh 1.0.0 ./publish/linux-x64/XdpUdpSender ./dist
-  sudo apt install ./dist/xdp-udp-sender_1.0.0_amd64.deb
+  ./packaging/build-deb.sh 1.0.1 ./publish/linux-x64/XdpUdpSender ./dist
+  sudo apt install ./dist/xdp-udp-sender_1.0.1_amd64.deb
   ```
-
-### Publish a new APT release (GitHub Pages)
-Push a new version tag to trigger `.github/workflows/apt-repo.yml` automatically:
-```bash
-git tag v1.1.0
-git push origin v1.1.0
-```
-For initial APT repository & GPG setup instructions, see [APT_GITHUB_PAGES_GUIDE.md](APT_GITHUB_PAGES_GUIDE.md).

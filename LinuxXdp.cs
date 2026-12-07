@@ -299,15 +299,17 @@ public static unsafe class LinuxXdp
         public bool NeedsWakeup()
             => (Volatile.Read(ref *TxFlagsPtr) & XDP_RING_NEED_WAKEUP) != 0;
 
-        public void KickTx()
+        public bool KickTx()
         {
             nint r = sendto(Fd, 0, 0, MSG_DONTWAIT, 0, 0);
-            if (r < 0)
-            {
-                int err = Marshal.GetLastPInvokeError();
-                if (err != EAGAIN && err != EBUSY && err != ENOBUFS)
-                    throw new InvalidOperationException($"sendto(AF_XDP) failed with errno {err}.");
-            }
+            if (r >= 0)
+                return true;
+
+            int err = Marshal.GetLastPInvokeError();
+            if (err == EAGAIN || err == EBUSY || err == ENOBUFS)
+                return false;
+
+            throw new InvalidOperationException($"sendto(AF_XDP) failed with errno {err}.");
         }
 
         private const int ENOBUFS = 105;

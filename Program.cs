@@ -399,8 +399,8 @@ internal static unsafe class Program
             Console.SetCursorPosition(0, tableTop);
         }
 
-        Console.WriteLine("  Socket  |   Mpps  | Wire Mbps | In-Flight | Pokes/s | Share | Load                  ");
-        Console.WriteLine("  --------+---------+-----------+-----------+---------+-------+-----------------------");
+        Console.WriteLine("  Socket  |   Mpps  | Wire Mbps | In-Flight |  Pokes/s  | Share | Load                  ");
+        Console.WriteLine("  --------+---------+-----------+-----------+-----------+-------+-----------------------");
 
         for (int i = 0; i < n; i++)
         {
@@ -413,7 +413,7 @@ internal static unsafe class Program
             string bar = new string('#', barLen) + new string('.', 16 - barLen);
 
             Console.WriteLine(
-                $"  T{i,-2}->Q{stats[i].BoundQueue,-2} | {mpps,7:F3} | {wireMbps,9:F1} | {inFlight[i],9:N0} | {pokesPerSec,7:N0} | {share,4:F0}% | [{bar}]   ");
+                $"  T{i,-2}->Q{stats[i].BoundQueue,-2} | {mpps,7:F3} | {wireMbps,9:F1} | {inFlight[i],9:N0} | {pokesPerSec,9:N0} | {share,4:F0}% | [{bar}]   ");
         }
 
         double totMpps = (totalDelta / dt) / 1e6;
@@ -421,9 +421,9 @@ internal static unsafe class Program
         double totWireMbps = (totalDelta * (double)wireBytesPerPkt * 8.0 / dt) / 1e6;
         double totPokes = totalPokesDelta / dt;
 
-        Console.WriteLine("  --------+---------+-----------+-----------+---------+-------+-----------------------");
+        Console.WriteLine("  --------+---------+-----------+-----------+-----------+-------+-----------------------");
         Console.WriteLine(
-            $"  TOTAL   | {totMpps,7:F3} | {totWireMbps,9:F1} | {totalInFlight,9:N0} | {totPokes,7:N0} |  100% | L2: {totL2Mbps:F1} Mbps      ");
+            $"  TOTAL   | {totMpps,7:F3} | {totWireMbps,9:F1} | {totalInFlight,9:N0} | {totPokes,9:N0} |  100% | L2: {totL2Mbps:F1} Mbps      ");
         Console.WriteLine($"  Total packets sent: {totalCompleted:N0} (Ctrl+C to stop)                                  ");
 
         return lineCount;
@@ -531,12 +531,16 @@ internal static unsafe class Program
                 }
             }
 
-            // 3. Kick kernel TX when requested (or in copy mode when frames are in flight)
-            if (xsk.NeedsWakeup() || (xsk.CopyMode && submitted > completedTotal))
+            // 3. Kick kernel TX only when XDP_RING_NEED_WAKEUP is set by the kernel
+            if (xsk.NeedsWakeup())
             {
-                xsk.KickTx();
+                bool sent = xsk.KickTx();
                 pokes++;
                 Volatile.Write(ref stats.Pokes, (long)pokes);
+
+                // Avoid hammering txq->_xmit_lock with millions of failed sendto() calls when NIC TX ring is full
+                if (!sent)
+                    Thread.SpinWait(256);
             }
         }
     }

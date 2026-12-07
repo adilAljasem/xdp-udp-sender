@@ -55,6 +55,7 @@ sudo xdp-udp-sender \
 | `--src-port <port>` | `12345` | Base source UDP port (increments per thread) |
 | `--dst-mac <mac>` | auto | Target MAC (auto-resolved via ARP, or default gateway MAC if off-subnet) |
 | `--payload-size <bytes>` | `1` | UDP payload size (`1..1472`) |
+| `--pps <rate>` | `0` (unlimited) | Max total packets/sec (supports `k`/`m` suffixes, e.g. `200k`, `1.2m`) |
 | `--count <n>` | `0` | Total packets to send (`0` = infinite until `Ctrl+C`) |
 | `--threads <n>` | `1` | Parallel AF_XDP TX threads/sockets (`1..64`) |
 | `--queues <n>` | `1` | Number of NIC queues to spread threads across |
@@ -62,7 +63,7 @@ sudo xdp-udp-sender \
 | `--ring-size <n>` | `4096` | Ring descriptor size (power of 2: `128..65536`) |
 | `--batch <n>` | `512` | TX descriptors per batch |
 | `--mode <auto\|native\|generic>` | `auto` | AF_XDP bind mode (`native` = zero-copy, `generic` = copy mode) |
-| `--per-queue` | off | Show live per-queue table (Mpps, Wire Mbps, In-Flight, Pokes/s) |
+| `--per-queue` | off | Show live per-queue table (PPS, Wire Mbps, In-Flight, Pokes/s) |
 | `--no-pad` | off | Send raw 43-byte frame instead of 60-byte Ethernet minimum |
 
 ---

@@ -50,6 +50,7 @@ internal static unsafe class Program
         ushort srcPort = 12345;
         int payloadLen = 1;
         ulong targetCount = 0; // 0 = infinite (-c 0)
+        double targetPps = 0;  // 0 = unlimited
         uint baseQueue = 0;
         uint queueCount = 1;
         int threadCount = 1;
@@ -72,6 +73,7 @@ internal static unsafe class Program
                     case "--src-port": srcPort = ushort.Parse(args[++i]); break;
                     case "--payload-size": payloadLen = int.Parse(args[++i]); break;
                     case "--count": targetCount = ulong.Parse(args[++i]); break;
+                    case "--pps": targetPps = ParseRate(args[++i]); break;
                     case "--queue": baseQueue = uint.Parse(args[++i]); break;
                     case "--queues": queueCount = uint.Parse(args[++i]); break;
                     case "--threads": threadCount = int.Parse(args[++i]); break;
@@ -96,6 +98,8 @@ internal static unsafe class Program
 
             if (payloadLen < 1 || payloadLen > 1472)
                 throw new ArgumentException("--payload-size must be between 1 and 1472 bytes.");
+            if (targetPps < 0)
+                throw new ArgumentException("--pps must be >= 0 (use 0 for unlimited, or e.g. 200k, 1.5m).");
             if (threadCount < 1 || threadCount > 64)
                 throw new ArgumentException("--threads must be between 1 and 64.");
             if (queueCount < 1)
@@ -140,11 +144,12 @@ internal static unsafe class Program
             Console.WriteLine($"Target    : {dstIp}:{dstPort} ({NetworkHelper.FormatMac(dstMac)}){(routedVia is not null ? $" [via gw {routedVia}]" : "")}");
             Console.WriteLine($"Frame     : {frameLen} bytes (UDP payload: {payloadLen} bytes), mode {mode}");
             Console.WriteLine($"Tuning    : threads={threadCount}, queues={queueCount} (base {baseQueue}), ring={ringSize}, batch={batchSize}");
+            Console.WriteLine($"Rate Cap  : {(targetPps > 0 ? $"{targetPps:N0} pps ({targetPps / 1e6:F3} Mpps)" : "unlimited")}");
             Console.WriteLine($"Count     : {(targetCount == 0 ? "infinite (Ctrl+C to stop)" : targetCount.ToString("N0"))}");
 
             return RunMultiThreadTx(
                 adapter, dstMac, dstIp, srcPort, dstPort, payloadLen, padEth,
-                baseQueue, queueCount, threadCount, ringSize, batchSize, mode, bindFlags, targetCount, perQueue);
+                baseQueue, queueCount, threadCount, ringSize, batchSize, mode, bindFlags, targetCount, targetPps, perQueue);
         }
         catch (Exception ex)
         {
@@ -169,6 +174,7 @@ internal static unsafe class Program
         string mode,
         NativeXdp.XskBindFlags bindFlags,
         ulong targetCount,
+        double targetPps,
         bool perQueue)
     {
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; _running = false; };
@@ -193,6 +199,8 @@ internal static unsafe class Program
                 workerQuota = targetCount / (ulong)threadCount + ((ulong)t < targetCount % (ulong)threadCount ? 1UL : 0UL);
             }
 
+            double workerPps = targetPps > 0 ? targetPps / threadCount : 0;
+
             byte[] frame = NetworkHelper.BuildUdpFrame(
                 adapter.MacAddress, dstMac, adapter.IpAddress, dstIp,
                 workerSrcPort, dstPort, payloadLen, padEth);
@@ -205,14 +213,14 @@ internal static unsafe class Program
                     {
                         RunLinuxWorker(
                             adapter.IfIndex, preferredQueue, baseQueue, mode,
-                            ringSize, batchSize, frame, workerQuota,
+                            ringSize, batchSize, frame, workerQuota, workerPps,
                             ref stats[workerId], startGate);
                     }
                     else
                     {
                         RunWindowsWorker(
                             adapter.IfIndex, preferredQueue, baseQueue, bindFlags,
-                            ringSize, batchSize, frame, workerQuota,
+                            ringSize, batchSize, frame, workerQuota, workerPps,
                             ref stats[workerId], startGate);
                     }
                 }
@@ -307,10 +315,10 @@ internal static unsafe class Program
                 {
                     long total = SumCompleted(stats);
                     long delta = total - lastCompleted;
-                    double mpps = (delta / dt) / 1e6;
+                    double pps = delta / dt;
                     double l2Mbps = (delta * (double)frameLen * 8.0 / dt) / 1e6;
                     double wireMbps = (delta * (double)wireBytesPerPkt * 8.0 / dt) / 1e6;
-                    Console.WriteLine($"  {mpps:F3} Mpps | {l2Mbps:F1} Mbps (L1 wire: {wireMbps:F1} Mbps) | total: {total:N0}");
+                    Console.WriteLine($"  {pps,10:N0} pps ({pps / 1e6:F3} Mpps) | {l2Mbps:F1} Mbps (L1 wire: {wireMbps:F1} Mbps) | total: {total:N0}");
                     lastCompleted = total;
                 }
                 lastReportMs = nowMs;
@@ -331,9 +339,9 @@ internal static unsafe class Program
 
         long finalTotal = SumCompleted(stats);
         double totalSecs = sw.Elapsed.TotalSeconds;
-        double avgMpps = totalSecs > 0 ? (finalTotal / totalSecs) / 1e6 : 0;
+        double avgPps = totalSecs > 0 ? finalTotal / totalSecs : 0;
         double avgWireMbps = totalSecs > 0 ? (finalTotal * (double)wireBytesPerPkt * 8.0 / totalSecs) / 1e6 : 0;
-        Console.WriteLine($"\nDone: {finalTotal:N0} packets in {totalSecs:F2}s ({avgMpps:F3} Mpps avg, {avgWireMbps:F1} Mbps wire)");
+        Console.WriteLine($"\nDone: {finalTotal:N0} packets in {totalSecs:F2}s ({avgPps:N0} pps / {avgPps / 1e6:F3} Mpps avg, {avgWireMbps:F1} Mbps wire)");
         if (threadCount > 1 && totalSecs > 0)
         {
             Console.WriteLine("Per-socket averages:");
@@ -341,7 +349,7 @@ internal static unsafe class Program
             {
                 long c = Volatile.Read(ref stats[t].Completed);
                 double share = finalTotal > 0 ? (100.0 * c / finalTotal) : 0;
-                Console.WriteLine($"  T{t} (Q{stats[t].BoundQueue}): {c / totalSecs / 1e6:F3} Mpps | {c,12:N0} pkts ({share:F1}%)");
+                Console.WriteLine($"  T{t} (Q{stats[t].BoundQueue}): {c / totalSecs,10:N0} pps | {c,12:N0} pkts ({share:F1}%)");
             }
         }
         return 0;
@@ -399,12 +407,12 @@ internal static unsafe class Program
             Console.SetCursorPosition(0, tableTop);
         }
 
-        Console.WriteLine("  Socket  |   Mpps  | Wire Mbps | In-Flight |  Pokes/s  | Share | Load                  ");
-        Console.WriteLine("  --------+---------+-----------+-----------+-----------+-------+-----------------------");
+        Console.WriteLine("  Socket  |        PPS | Wire Mbps | In-Flight |  Pokes/s  | Share | Load                  ");
+        Console.WriteLine("  --------+------------+-----------+-----------+-----------+-------+-----------------------");
 
         for (int i = 0; i < n; i++)
         {
-            double mpps = (deltaPkts[i] / dt) / 1e6;
+            double pps = deltaPkts[i] / dt;
             double wireMbps = (deltaPkts[i] * (double)wireBytesPerPkt * 8.0 / dt) / 1e6;
             double pokesPerSec = deltaPokes[i] / dt;
             double share = totalDelta > 0 ? (100.0 * deltaPkts[i] / totalDelta) : 0;
@@ -413,17 +421,17 @@ internal static unsafe class Program
             string bar = new string('#', barLen) + new string('.', 16 - barLen);
 
             Console.WriteLine(
-                $"  T{i,-2}->Q{stats[i].BoundQueue,-2} | {mpps,7:F3} | {wireMbps,9:F1} | {inFlight[i],9:N0} | {pokesPerSec,9:N0} | {share,4:F0}% | [{bar}]   ");
+                $"  T{i,-2}->Q{stats[i].BoundQueue,-2} | {pps,10:N0} | {wireMbps,9:F1} | {inFlight[i],9:N0} | {pokesPerSec,9:N0} | {share,4:F0}% | [{bar}]   ");
         }
 
-        double totMpps = (totalDelta / dt) / 1e6;
+        double totPps = totalDelta / dt;
         double totL2Mbps = (totalDelta * (double)frameLen * 8.0 / dt) / 1e6;
         double totWireMbps = (totalDelta * (double)wireBytesPerPkt * 8.0 / dt) / 1e6;
         double totPokes = totalPokesDelta / dt;
 
-        Console.WriteLine("  --------+---------+-----------+-----------+-----------+-------+-----------------------");
+        Console.WriteLine("  --------+------------+-----------+-----------+-----------+-------+-----------------------");
         Console.WriteLine(
-            $"  TOTAL   | {totMpps,7:F3} | {totWireMbps,9:F1} | {totalInFlight,9:N0} | {totPokes,9:N0} |  100% | L2: {totL2Mbps:F1} Mbps      ");
+            $"  TOTAL   | {totPps,10:N0} | {totWireMbps,9:F1} | {totalInFlight,9:N0} | {totPokes,9:N0} |  100% | L2: {totL2Mbps:F1} Mbps      ");
         Console.WriteLine($"  Total packets sent: {totalCompleted:N0} (Ctrl+C to stop)                                  ");
 
         return lineCount;
@@ -446,6 +454,7 @@ internal static unsafe class Program
         uint batchSize,
         byte[] frame,
         ulong quota,
+        double workerPps,
         ref WorkerStats stats,
         ManualResetEventSlim startGate)
     {
@@ -476,6 +485,12 @@ internal static unsafe class Program
         ulong completedTotal = 0;
         ulong pokes = 0;
 
+        bool rateLimited = workerPps > 0;
+        double tokensPerTick = rateLimited ? workerPps / Stopwatch.Frequency : 0;
+        double maxBurst = rateLimited ? Math.Clamp(workerPps * 0.005, 1.0, batchSize) : batchSize;
+        double tokens = maxBurst;
+        long lastTs = rateLimited ? Stopwatch.GetTimestamp() : 0;
+
         while (_running)
         {
             // 1. Reclaim completed TX frames from Completion Ring
@@ -495,8 +510,20 @@ internal static unsafe class Program
             if (quota > 0 && completedTotal >= quota)
                 break;
 
-            // 2. Fill TX Ring in batches
+            // 2. Fill TX Ring in batches (paced if --pps is set)
             uint want = Math.Min((uint)freeTop, batchSize);
+            if (rateLimited)
+            {
+                long now = Stopwatch.GetTimestamp();
+                tokens += (now - lastTs) * tokensPerTick;
+                lastTs = now;
+                if (tokens > maxBurst) tokens = maxBurst;
+
+                uint allowed = tokens >= 1.0 ? (uint)tokens : 0u;
+                if (allowed < want)
+                    want = allowed;
+            }
+
             if (quota > 0)
             {
                 ulong remaining = quota - submitted;
@@ -504,6 +531,7 @@ internal static unsafe class Program
                     want = (uint)remaining;
             }
 
+            uint sentNow = 0;
             if (want > 0)
             {
                 uint freeTx = ringSize - (txProd - txCons);
@@ -513,8 +541,8 @@ internal static unsafe class Program
                     freeTx = ringSize - (txProd - txCons);
                 }
 
-                uint n = Math.Min(want, freeTx);
-                for (uint i = 0; i < n; i++)
+                sentNow = Math.Min(want, freeTx);
+                for (uint i = 0; i < sentNow; i++)
                 {
                     ref LinuxXdp.XdpDesc d = ref xsk.TxDescs[(txProd + i) & mask];
                     d.Addr = freeStack[--freeTop];
@@ -522,25 +550,31 @@ internal static unsafe class Program
                     d.Options = 0;
                 }
 
-                if (n > 0)
+                if (sentNow > 0)
                 {
-                    txProd += n;
+                    txProd += sentNow;
                     Volatile.Write(ref *xsk.TxProdPtr, txProd);
-                    submitted += n;
+                    submitted += sentNow;
                     Volatile.Write(ref stats.Submitted, (long)submitted);
+                    if (rateLimited)
+                        tokens -= sentNow;
                 }
             }
 
-            // 3. Kick kernel TX only when XDP_RING_NEED_WAKEUP is set by the kernel
-            if (xsk.NeedsWakeup())
+            // 3. Kick kernel TX only when unconsumed descriptors are waiting in the TX ring
+            if ((sentNow > 0 || txProd != Volatile.Read(ref *xsk.TxConsPtr)) && xsk.NeedsWakeup())
             {
                 bool sent = xsk.KickTx();
                 pokes++;
                 Volatile.Write(ref stats.Pokes, (long)pokes);
 
-                // Avoid hammering txq->_xmit_lock with millions of failed sendto() calls when NIC TX ring is full
                 if (!sent)
                     Thread.SpinWait(256);
+            }
+            else if (rateLimited && sentNow == 0 && completed == 0)
+            {
+                if (workerPps < 2000) Thread.Sleep(1);
+                else Thread.SpinWait(64);
             }
         }
     }
@@ -554,6 +588,7 @@ internal static unsafe class Program
         uint batchSize,
         byte[] frame,
         ulong quota,
+        double workerPps,
         ref WorkerStats stats,
         ManualResetEventSlim startGate)
     {
@@ -590,7 +625,6 @@ internal static unsafe class Program
             }
             catch when (preferredQueue != fallbackQueue)
             {
-                // NIC has fewer queues than requested; share fallbackQueue (e.g. queue 0)
                 boundQueue = fallbackQueue;
                 NativeXdp.XskBind(sock, ifIndex, fallbackQueue, bindFlags);
             }
@@ -624,7 +658,13 @@ internal static unsafe class Program
             ulong completedTotal = 0;
             ulong pokes = 0;
 
-            // Zero-allocation, zero-timer TX hot loop
+            bool rateLimited = workerPps > 0;
+            double tokensPerTick = rateLimited ? workerPps / Stopwatch.Frequency : 0;
+            double maxBurst = rateLimited ? Math.Clamp(workerPps * 0.005, 1.0, batchSize) : batchSize;
+            double tokens = maxBurst;
+            long lastTs = rateLimited ? Stopwatch.GetTimestamp() : 0;
+
+            // Zero-allocation TX hot loop
             while (_running)
             {
                 // 1. Drain all completed TX descriptors
@@ -644,8 +684,20 @@ internal static unsafe class Program
                 if (quota > 0 && completedTotal >= quota)
                     break;
 
-                // 2. Fill TX ring in large batches before poking kernel
+                // 2. Fill TX ring in batches (paced if --pps is set)
                 uint want = Math.Min((uint)freeTop, batchSize);
+                if (rateLimited)
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    tokens += (now - lastTs) * tokensPerTick;
+                    lastTs = now;
+                    if (tokens > maxBurst) tokens = maxBurst;
+
+                    uint allowed = tokens >= 1.0 ? (uint)tokens : 0u;
+                    if (allowed < want)
+                        want = allowed;
+                }
+
                 if (quota > 0)
                 {
                     ulong remaining = quota - submitted;
@@ -653,9 +705,10 @@ internal static unsafe class Program
                         want = (uint)remaining;
                 }
 
+                uint txAvail = 0;
                 if (want > 0)
                 {
-                    uint txAvail = txRing.ProducerReserve(want, out uint txIdx);
+                    txAvail = txRing.ProducerReserve(want, out uint txIdx);
                     for (uint i = 0; i < txAvail; i++)
                     {
                         var desc = (NativeXdp.XskBufferDescriptor*)txRing.GetElement(txIdx + i);
@@ -669,15 +722,22 @@ internal static unsafe class Program
                         txRing.ProducerSubmit(txAvail);
                         submitted += txAvail;
                         Volatile.Write(ref stats.Submitted, (long)submitted);
+                        if (rateLimited)
+                            tokens -= txAvail;
                     }
                 }
 
-                // 3. Poke kernel TX only when requested
-                if (txRing.NeedPoke())
+                // 3. Poke kernel TX only when requested and new/unconsumed frames exist
+                if ((txAvail > 0 || submitted > completedTotal) && txRing.NeedPoke())
                 {
                     NativeXdp.XskNotifySocket(sock, NativeXdp.XskNotifyFlags.PokeTx);
                     pokes++;
                     Volatile.Write(ref stats.Pokes, (long)pokes);
+                }
+                else if (rateLimited && txAvail == 0 && compAvail == 0)
+                {
+                    if (workerPps < 2000) Thread.Sleep(1);
+                    else Thread.SpinWait(64);
                 }
             }
         }
@@ -686,6 +746,24 @@ internal static unsafe class Program
             if (sock != 0) NativeXdp.CloseHandle(sock);
             if (umemPtr != 0) NativeXdp.FreeUmem(umemPtr);
         }
+    }
+
+    private static double ParseRate(string raw)
+    {
+        string s = raw.Trim().Replace("_", "").Replace(",", "");
+        if (string.IsNullOrEmpty(s))
+            throw new ArgumentException("Invalid --pps value.");
+
+        double mult = 1.0;
+        char last = char.ToLowerInvariant(s[^1]);
+        if (last == 'k') { mult = 1e3; s = s[..^1]; }
+        else if (last == 'm') { mult = 1e6; s = s[..^1]; }
+        else if (last == 'g') { mult = 1e9; s = s[..^1]; }
+
+        if (!double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double val) || val < 0)
+            throw new ArgumentException($"Invalid --pps value '{raw}'. Examples: 500, 200k, 1.2m");
+
+        return val * mult;
     }
 
     private static AdapterInfo? ResolveAdapter(List<AdapterInfo> adapters, string? selector, IPAddress dstIp)
@@ -728,6 +806,7 @@ internal static unsafe class Program
               --src-port <port>         Base source UDP port (default: 12345)
               --dst-mac <mac>           Destination MAC (auto-resolved via ARP if omitted)
               --payload-size <bytes>    UDP payload size in bytes, 1..1472 (default: 1)
+              --pps <rate>              Max total packets/sec, 0 = unlimited (e.g. 500, 200k, 1.2m)
               --count <n>               Total packets to send, 0 = infinite (default: 0)
               --threads <n>             Parallel AF_XDP TX threads/sockets, 1..64 (default: 1)
               --queues <n>              Number of NIC queues to spread threads across (default: 1)
@@ -735,11 +814,12 @@ internal static unsafe class Program
               --ring-size <n>           Ring descriptor count, power of 2 (default: 4096)
               --batch <n>               TX descriptors per batch (default: 512)
               --mode <auto|native|generic>  XDP bind mode (default: auto)
-              --per-queue               Show live per-queue dashboard (Mpps, wire Mbps, in-flight, pokes/s)
+              --per-queue               Show live per-queue dashboard (PPS, wire Mbps, in-flight, pokes/s)
               --no-pad                  Send raw 43-byte frame instead of 60-byte Ethernet minimum
 
-            Example (4 threads across 4 queues with live dashboard):
+            Examples:
               xdp-udp-sender --dst-ip 192.168.2.45 --dst-port 55555 --payload-size 1 --threads 4 --queues 4 --per-queue
+              xdp-udp-sender --dst-ip 192.168.2.45 --dst-port 55555 --pps 200k --threads 4 --queues 4 --per-queue
             """);
     }
 }
